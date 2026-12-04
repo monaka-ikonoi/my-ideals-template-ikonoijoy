@@ -6,11 +6,58 @@ Usage: python split_image.py input output [options]
 
 import os
 import argparse
-from PIL import Image
+import sys
+import tempfile
+from dataclasses import dataclass
+from PIL import Image, ImageOps
 import numpy as np
 
 # Supported input formats
 INPUT_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.gif'}
+
+
+@dataclass
+class _Slice:
+    row: int
+    col: int
+    box: tuple
+    output_path: str
+    trim_info: str
+
+
+@dataclass
+class _SplitPlan:
+    image_path: str
+    output_dir: str
+    output_format: str
+    quality: int
+    slices: list
+
+
+def _has_transparency(img):
+    return 'A' in img.getbands() or 'transparency' in img.info
+
+
+def _load_image(image_path):
+    """Load detached pixels in display orientation, preserving transparency."""
+    with Image.open(image_path) as source:
+        oriented = ImageOps.exif_transpose(source)
+        with oriented:
+            return oriented.convert('RGBA' if _has_transparency(oriented) else 'RGB')
+
+
+def _white_background(img):
+    """Make an RGB copy with transparent pixels composited onto white."""
+    if not _has_transparency(img):
+        return img.convert('RGB')
+    with img.convert('RGBA') as rgba:
+        background = Image.new('RGB', img.size, 'white')
+        background.paste(rgba, mask=rgba.getchannel('A'))
+        return background
+
+
+def _canonical_path(path):
+    return os.path.normcase(os.path.realpath(path))
 
 
 def trim_white_border(img_array, brightness_threshold=250, white_ratio=0.85, max_trim=10, sides="tblr"):
@@ -72,7 +119,9 @@ def generate_output_filename(base_name, row, col, total_cols, suffix_template, s
     n = row * total_cols + col
     
     if suffix_list:
-        suffix = suffix_list[n % len(suffix_list)]
+        if n >= len(suffix_list):
+            raise ValueError("Not enough suffixes for all slices")
+        suffix = suffix_list[n]
         return f"{base_name}{suffix}"
     
     return suffix_template.format(
@@ -84,30 +133,46 @@ def generate_output_filename(base_name, row, col, total_cols, suffix_template, s
     )
 
 
-def save_image(img, output_path, output_format, quality=95):
-    """Save image in specified format."""
+def save_image(img, output_path, output_format, quality=95, force=False):
+    """Save exclusively by default, or atomically replace the output with force."""
     format_lower = output_format.lower().lstrip('.')
-    
-    if format_lower in ('jpg', 'jpeg'):
-        img = img.convert('RGB')
-        img.save(output_path, 'JPEG', quality=quality)
-    elif format_lower == 'png':
-        img.save(output_path, 'PNG')
-    elif format_lower == 'webp':
-        img.save(output_path, 'WEBP', quality=quality)
+    format_name = Image.registered_extensions().get('.' + format_lower)
+    if format_name is None:
+        raise ValueError(f"Unsupported output format: {output_format}")
+    options = {} if format_lower == 'png' else {'quality': quality}
+    # Encode forced replacements beside the destination so failures preserve the old file.
+    if force:
+        output = tempfile.NamedTemporaryFile(
+            mode='wb', dir=os.path.dirname(os.path.abspath(output_path)),
+            prefix='.split-image-', suffix='.tmp', delete=False
+        )
+        write_path = output.name
     else:
-        img.save(output_path, quality=quality)
+        output = open(output_path, 'xb')
+        write_path = output_path
+    try:
+        with output:
+            if format_name == 'JPEG':
+                with _white_background(img) as flattened:
+                    flattened.save(output, format_name, **options)
+            else:
+                img.save(output, format_name, **options)
+        if force:
+            os.replace(write_path, output_path)
+    except Exception:
+        os.unlink(write_path)
+        raise
 
 
-def split_composite_image(image_path, output_dir, white_threshold=245, 
+def _plan_composite_image(image_path, output_dir, white_threshold=245,
                           min_size=50, min_gap=3, white_ratio=0.98,
                           trim=False, trim_max=10, trim_threshold=248,
                           trim_sides="tblr",
                           suffix_template="{name}_{row}_{col}",
                           suffix_list=None, output_format="jpg", quality=95):
-    """Split a composite image into individual sub-images."""
-    img = Image.open(image_path).convert('RGB')
-    arr = np.array(img)
+    """Detect slices without writing files or retaining decoded images."""
+    with _load_image(image_path) as img, _white_background(img) as detection_img:
+        arr = np.array(detection_img)
     height, width = arr.shape[:2]
     
     def is_white_column(col):
@@ -158,13 +223,14 @@ def split_composite_image(image_path, output_dir, white_threshold=245,
     
     total_images = len(h_regions) * len(v_regions)
     if suffix_list and len(suffix_list) < total_images:
-        print(f"  Warning: suffix list ({len(suffix_list)}) < slices ({total_images}), will cycle")
+        raise ValueError(
+            f"Suffix list ({len(suffix_list)}) is shorter than slices ({total_images}): {image_path}"
+        )
     
-    os.makedirs(output_dir, exist_ok=True)
     base_name = os.path.splitext(os.path.basename(image_path))[0]
     output_ext = f".{output_format.lower().lstrip('.')}"
     
-    count = 0
+    slices = []
     for vi, (y1, y2) in enumerate(v_regions):
         for hi, (x1, x2) in enumerate(h_regions):
             crop_x1, crop_y1, crop_x2, crop_y2 = x1, y1, x2, y2
@@ -189,65 +255,89 @@ def split_composite_image(image_path, output_dir, white_threshold=245,
             else:
                 trim_info = ""
             
-            cropped = img.crop((crop_x1, crop_y1, crop_x2, crop_y2))
-            
             output_name = generate_output_filename(
                 base_name, vi, hi, len(h_regions), 
                 suffix_template, suffix_list
             )
             output_path = os.path.join(output_dir, output_name + output_ext)
             
-            save_image(cropped, output_path, output_format, quality)
-            count += 1
-            
-            final_w = crop_x2 - crop_x1
-            final_h = crop_y2 - crop_y1
-            print(f"    [{vi},{hi}] {final_w}x{final_h}{trim_info} -> {output_name}{output_ext}")
-    
-    return count
+            slices.append(_Slice(
+                vi, hi, (crop_x1, crop_y1, crop_x2, crop_y2), output_path, trim_info
+            ))
+
+    return _SplitPlan(image_path, output_dir, output_format, quality, slices)
 
 
-def process_directory(input_dir, output_dir, recursive=False, **kwargs):
-    """Process images in a directory."""
-    total = 0
-    
-    if recursive:
-        for root, dirs, files in os.walk(input_dir):
-            rel_path = os.path.relpath(root, input_dir)
-            if rel_path == ".":
-                rel_path = ""
-            
-            current_output_dir = os.path.join(output_dir, rel_path) if rel_path else output_dir
-            
-            image_files = [f for f in sorted(files) 
-                          if os.path.splitext(f)[1].lower() in INPUT_EXTENSIONS]
-            
-            if image_files:
-                if rel_path:
-                    print(f"\n[Dir] {rel_path}")
-                
-                for filename in image_files:
-                    image_path = os.path.join(root, filename)
-                    print(f"Processing: {filename}")
-                    count = split_composite_image(
-                        image_path, 
-                        current_output_dir, 
-                        **kwargs
-                    )
-                    total += count
-    else:
-        for filename in sorted(os.listdir(input_dir)):
-            if os.path.splitext(filename)[1].lower() in INPUT_EXTENSIONS:
-                image_path = os.path.join(input_dir, filename)
-                print(f"Processing: {filename}")
-                count = split_composite_image(
-                    image_path,
-                    output_dir,
-                    **kwargs
+def _validate_output_paths(plans, force=False):
+    """Check every destination in a batch before any output is written."""
+    input_paths = {_canonical_path(plan.image_path) for plan in plans}
+    seen = set()
+    for plan in plans:
+        for piece in plan.slices:
+            path = _canonical_path(piece.output_path)
+            if path in seen:
+                raise ValueError(f"Duplicate output filename: {piece.output_path}")
+            if force and path in input_paths:
+                raise ValueError(f"Output would overwrite an input image: {piece.output_path}")
+            if os.path.isdir(piece.output_path):
+                raise IsADirectoryError(f"Output path is a directory: {piece.output_path}")
+            if not force and os.path.lexists(piece.output_path):
+                raise FileExistsError(
+                    f"Output already exists: {piece.output_path} (use --force to overwrite)"
                 )
-                total += count
-    
-    return total
+            seen.add(path)
+
+
+def _write_plan(plan, force=False):
+    with _load_image(plan.image_path) as img:
+        os.makedirs(plan.output_dir, exist_ok=True)
+        for piece in plan.slices:
+            with img.crop(piece.box) as cropped:
+                save_image(cropped, piece.output_path, plan.output_format, plan.quality, force=force)
+            x1, y1, x2, y2 = piece.box
+            print(f"    [{piece.row},{piece.col}] {x2 - x1}x{y2 - y1}{piece.trim_info}"
+                  f" -> {os.path.basename(piece.output_path)}")
+    return len(plan.slices)
+
+
+def split_composite_image(image_path, output_dir, white_threshold=245,
+                          min_size=50, min_gap=3, white_ratio=0.98,
+                          trim=False, trim_max=10, trim_threshold=248,
+                          trim_sides="tblr",
+                          suffix_template="{name}_{row}_{col}",
+                          suffix_list=None, output_format="jpg", quality=95, force=False):
+    """Validate output names, then split an image; force permits replacing outputs."""
+    plan = _plan_composite_image(
+        image_path, output_dir, white_threshold, min_size, min_gap, white_ratio,
+        trim, trim_max, trim_threshold, trim_sides,
+        suffix_template, suffix_list, output_format, quality
+    )
+    _validate_output_paths([plan], force=force)
+    return _write_plan(plan, force=force)
+
+
+def process_directory(input_dir, output_dir, recursive=False, force=False, **kwargs):
+    """Plan the whole batch, excluding its output directory, before writing."""
+    output_root = _canonical_path(output_dir)
+    if _canonical_path(input_dir) == output_root:
+        raise ValueError("Input and output directories must be different")
+
+    plans = []
+    walk = os.walk(input_dir) if recursive else [(input_dir, [], os.listdir(input_dir))]
+    for root, dirs, files in walk:
+        dirs[:] = sorted(d for d in dirs
+                         if _canonical_path(os.path.join(root, d)) != output_root)
+        rel_path = os.path.relpath(root, input_dir)
+        current_output_dir = output_dir if rel_path == '.' else os.path.join(output_dir, rel_path)
+        for filename in sorted(files):
+            image_path = os.path.join(root, filename)
+            if (os.path.splitext(filename)[1].lower() in INPUT_EXTENSIONS
+                    and os.path.isfile(image_path)):
+                print(f"Processing: {os.path.relpath(image_path, input_dir)}")
+                plans.append(_plan_composite_image(image_path, current_output_dir, **kwargs))
+
+    _validate_output_paths(plans, force=force)
+    return sum(_write_plan(plan, force=force) for plan in plans)
 
 
 def parse_suffix_list(suffix_str):
@@ -273,6 +363,7 @@ Naming Options (mutually exclusive):
      --suffixes="-foo,-bar,-baz"     -> photo-foo.jpg, photo-bar.jpg, photo-baz.jpg
      
      NOTE: Use "=" when suffixes start with "-" to avoid argument parsing issues.
+     Provide enough unique suffixes for all slices; suffixes are never cycled.
 
   2. Template --suffix: use variables to generate names
      --suffix "{name}_{N}"           -> photo_1.jpg, photo_2.jpg
@@ -283,6 +374,10 @@ Naming Options (mutually exclusive):
        {col}   column index (from 0)
        {n}     sequence number (from 0)
        {N}     sequence number (from 1)
+
+  Output filenames must be unique across the batch, even with --force.
+  Existing output files are overwritten only with --force; input images are never overwritten.
+  Recursive processing excludes the output directory; input and output directories must differ.
 
 Trim Sides:
   --trim-sides accepts combination of: t(top), b(bottom), l(left), r(right)
@@ -295,6 +390,7 @@ Trim Sides:
 
 Examples:
   %(prog)s input.jpg output
+  %(prog)s input.jpg output --force
   %(prog)s input.jpg output --suffixes="_a,_b,_c"
   %(prog)s input.jpg output --trim --trim-sides lr
   %(prog)s ./input ./output -R --trim --trim-sides lrb
@@ -342,6 +438,8 @@ Examples:
                         help='Output format: jpg, png, webp (default: webp)')
     parser.add_argument('-q', '--quality', type=int, default=95,
                         help='Output quality for jpg/webp (1-100), default: 95')
+    parser.add_argument('-f', '--force', action='store_true',
+                        help='Overwrite existing output files (batch filenames must still be unique)')
     
     args = parser.parse_args()
     
@@ -365,6 +463,7 @@ Examples:
         'suffix_list': suffix_list,
         'output_format': args.format,
         'quality': args.quality,
+        'force': args.force,
     }
     
     # Format trim sides for display
@@ -381,6 +480,7 @@ Examples:
     print(f"Output: {args.output}")
     print(f"Format: {args.format.upper()} (quality: {args.quality})")
     print(f"Recursive: {'Yes' if args.recursive else 'No'}")
+    print(f"Overwrite: {'Yes' if args.force else 'No'}")
     if args.trim:
         print(f"Trim: {', '.join(sides_display)}")
     else:
@@ -391,22 +491,25 @@ Examples:
         print(f"Template: {args.suffix}")
     print("=" * 50 + "\n")
     
-    if os.path.isfile(args.input):
-        print(f"Processing: {args.input}")
-        count = split_composite_image(args.input, args.output, **common_args)
-        print(f"\nDone! Extracted {count} images -> {args.output}")
-        
-    elif os.path.isdir(args.input):
-        total = process_directory(
-            args.input, 
-            args.output, 
-            recursive=args.recursive,
-            **common_args
-        )
-        print(f"\n{'='*50}")
-        print(f"All done! Extracted {total} images -> {args.output}")
-    else:
-        print(f"Error: '{args.input}' not found")
+    try:
+        if os.path.isfile(args.input):
+            print(f"Processing: {args.input}")
+            count = split_composite_image(args.input, args.output, **common_args)
+            print(f"\nDone! Extracted {count} images -> {args.output}")
+
+        elif os.path.isdir(args.input):
+            total = process_directory(
+                args.input,
+                args.output,
+                recursive=args.recursive,
+                **common_args
+            )
+            print(f"\n{'='*50}")
+            print(f"All done! Extracted {total} images -> {args.output}")
+        else:
+            raise FileNotFoundError(f"'{args.input}' not found")
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
     
     return 0
