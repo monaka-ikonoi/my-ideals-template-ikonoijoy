@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
 Image Downloader Script
-Downloads images from #subphotoimg > li > .imgBig selector
+Downloads images from legacy galleries, Swiper, or embedded Next.js product data
 Also supports range-based downloads for numeric filenames
 
 Usage:
     python3 download_images.py <URL> <directory> [filenames]
     python3 download_images.py <URL> <directory> -r <range>
     python3 download_images.py <URL> <directory> -r <range> -s <suffix>
+    python3 download_images.py <URL> <directory> --skip <count>
     
 Examples:
     python3 download_images.py 'https://example.com' 'images'
@@ -31,7 +32,7 @@ from datetime import datetime, timezone
 
 
 class ImageDownloader:
-    def __init__(self, url, directory, filenames=None, range_count=None, suffix=None, verbose=True):
+    def __init__(self, url, directory, filenames=None, range_count=None, suffix=None, verbose=True, skip=0):
         """
         Initialize the image downloader
         
@@ -42,13 +43,18 @@ class ImageDownloader:
             range_count: Number of images to download in range mode
             suffix: Optional suffix after the number (e.g., '_500')
             verbose: Print detailed output
+            skip: Skip the first N unique images before downloading; custom names
+                start with the first remaining image
         """
+        if skip < 0:
+            raise ValueError('skip must be non-negative')
         self.url = url
         self.directory = directory
         self.filenames = self._parse_filenames(filenames)
         self.range_count = range_count
         self.suffix = suffix
         self.verbose = verbose
+        self.skip = skip
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
@@ -112,7 +118,11 @@ class ImageDownloader:
         
         # Extract filename from path
         filename = os.path.basename(path)
-        base_path = os.path.dirname(path) + '/'
+        # UUIDs (including UUID-hash filenames) are not numeric sequences.
+        if re.match(r'^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:[-.]|$)',
+                    filename, re.IGNORECASE):
+            return None
+        base_path = os.path.dirname(path).rstrip('/') + '/'
         
         # Reconstruct base URL
         base_url = f"{parsed.scheme}://{parsed.netloc}{base_path}"
@@ -223,25 +233,64 @@ class ImageDownloader:
             self._print(f"✗ Error fetching page: {e}")
             sys.exit(1)
     
+    def _extract_next_product_images(self, soup):
+        """Read only the current product's images when Swiper is server-rendered empty."""
+        script = soup.find('script', id='__NEXT_DATA__')
+        if script is None:
+            return []
+        try:
+            data = json.loads(script.get_text())
+        except (ValueError, TypeError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        query = data.get('query', {})
+        props = data.get('props', {})
+        if not isinstance(query, dict) or not isinstance(props, dict):
+            return []
+        product_id = query.get('id') or urlparse(self.url).path.rstrip('/').rsplit('/', 1)[-1]
+        products = props.get('products', [])
+        if not isinstance(products, list):
+            return []
+        for product in products:
+            if not isinstance(product, dict):
+                continue
+            identifiers = (product.get('id'), product.get('product_uuid'),
+                           product.get('firebase_id'))
+            if product_id in identifiers:
+                images = product.get('images', [])
+                return images if isinstance(images, list) else []
+        return []
+
     def extract_image_urls(self, html):
         """Extract image URLs from HTML using BeautifulSoup"""
         self._print("Parsing HTML...")
         soup = BeautifulSoup(html, 'html.parser')
         
-        # Find images: #subphotoimg > li > .imgBig
+        # Preserve the legacy gallery, then use complete product data if present.
         images = soup.select('#subphotoimg > li > .imgBig')
-        
-        if not images:
-            self._print("✗ No images found with selector '#subphotoimg > li > .imgBig'")
-            sys.exit(1)
-        
+        sources = [img.get('data-src') or img.get('data-lazy-src') or img.get('src')
+                   for img in images]
+        if not sources:
+            sources = self._extract_next_product_images(soup)
+        if not sources:
+            images = soup.select('.swiper-slide:not(.swiper-slide-duplicate) img')
+            sources = [img.get('data-src') or img.get('data-lazy-src') or img.get('src')
+                       for img in images]
+
         image_urls = []
-        for img in images:
-            src = img.get('src')
-            if src:
-                # Convert relative URLs to absolute
-                full_url = urljoin(self.url, src)
+        seen = set()
+        for src in sources:
+            if isinstance(src, str) and src.strip():
+                full_url = urljoin(self.url, src.strip())
+                if urlparse(full_url).scheme not in ('http', 'https') or full_url in seen:
+                    continue
+                seen.add(full_url)
                 image_urls.append(full_url)
+
+        if not image_urls:
+            self._print('✗ No images found in the legacy gallery, Swiper, or current product data')
+            sys.exit(1)
         
         self._print(f"✓ Found {len(image_urls)} images")
         return image_urls
@@ -399,11 +448,17 @@ class ImageDownloader:
         
         self._print("")
         
-        # Create directory
-        self.create_directory()
-        
         # Get image URLs
         image_urls = self.get_image_urls()
+        if self.skip:
+            skipped = min(self.skip, len(image_urls))
+            image_urls = image_urls[self.skip:]
+            self._print(f"Skipped {skipped} entries; {len(image_urls)} images remaining")
+        if not image_urls:
+            self._print('No images remaining to download')
+            return 0, 0
+
+        self.create_directory()
         
         self._print("")
         self._print("Starting downloads...")
@@ -447,6 +502,11 @@ def main():
 Examples:
   # Download from webpage with selector
   %(prog)s 'https://example.com/page' 'images'
+
+  # Swiper / UUID product page: skip the first image (e.g. the overview)
+  %(prog)s 'https://example.com/products/PRODUCT-UUID' 'images' --skip 1
+  # Skip is applied after deduplication; custom filenames start after skipped entries.
+  # With -r, skip removes entries from the generated range (it does not extend it).
   
   # Download with custom filenames
   %(prog)s 'https://example.com/page' 'photos' -n '01.jpg,02.jpg,03.jpg'
@@ -487,9 +547,13 @@ Examples:
                         help='Suffix after the number (e.g., -s "_500" for prefix_01_500.jpg)')
     parser.add_argument('-q', '--quiet', action='store_true',
                         help='Quiet mode (minimal output)')
-    parser.add_argument('-v', '--version', action='version', version='%(prog)s 1.4')
+    parser.add_argument('--skip', type=int, default=0, metavar='X',
+                        help='Skip the first X images before downloading (default: 0)')
+    parser.add_argument('-v', '--version', action='version', version='%(prog)s 1.5')
     
     args = parser.parse_args()
+    if args.skip < 0:
+        parser.error('--skip must be non-negative')
     
     # Handle filename argument (support both positional and --names)
     filenames = args.filenames or args.filenames_alt
@@ -501,7 +565,8 @@ Examples:
         filenames=filenames,
         range_count=args.range_count,
         suffix=args.suffix,
-        verbose=not args.quiet
+        verbose=not args.quiet,
+        skip=args.skip
     )
     
     success, failed = downloader.download_all()
