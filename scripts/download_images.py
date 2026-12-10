@@ -358,18 +358,37 @@ class ImageDownloader:
         else:
             # Extract filename from URL, remove query parameters
             return os.path.basename(url).split('?')[0]
-    
+
+    def _fetch_image(self, url):
+        """Return the image bytes and the URL that provided them."""
+        parsed = urlparse(url)
+        compressed_prefix = '/monosys-prod/compressed/'
+        if parsed.hostname == 'storage.googleapis.com' and parsed.path.startswith(compressed_prefix):
+            original_path = parsed.path.replace(compressed_prefix, '/monosys-prod/', 1)
+            original_url = parsed._replace(path=original_path).geturl()
+            try:
+                response = self.session.get(original_url, timeout=30)
+                response.raise_for_status()
+            except requests.exceptions.RequestException:
+                self._print('Original unavailable; trying compressed image... ', end='')
+            else:
+                self._print('Using original (uncompressed) image... ', end='')
+                return response.content, original_url
+
+        response = self.session.get(url, timeout=30)
+        response.raise_for_status()
+        return response.content, url
+
     def download_image(self, url, filepath, index, total):
         """Download a single image and collect metadata"""
         filename = os.path.basename(filepath)
         self._print(f"[{index + 1}/{total}] Downloading: {filename}... ", end='')
         
         try:
-            response = self.session.get(url, timeout=30)
-            response.raise_for_status()
+            content, source_url = self._fetch_image(url)
             
             with open(filepath, 'wb') as f:
-                f.write(response.content)
+                f.write(content)
             
             size = os.path.getsize(filepath)
             size_str = self._format_size(size)
@@ -380,7 +399,7 @@ class ImageDownloader:
             # Store metadata (without size_human)
             self.metadata.append({
                 "file": filename,
-                "source": url,
+                "source": source_url,
                 "sha256": sha256,
                 "size": size
             })
@@ -505,6 +524,7 @@ Examples:
 
   # Swiper / UUID product page: skip the first image (e.g. the overview)
   %(prog)s 'https://example.com/products/PRODUCT-UUID' 'images' --skip 1
+  # Monosys images use the original when available and fall back to the compressed copy.
   # Skip is applied after deduplication; custom filenames start after skipped entries.
   # With -r, skip removes entries from the generated range (it does not extend it).
   
